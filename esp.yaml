@@ -1,0 +1,161 @@
+esphome:
+  name: atom-remote-control
+  friendly_name: atom-remote-control
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  ap:
+    ssid: "Atom-Remote-Control"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+globals:
+  - id: last_address
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: last_command
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: click_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    name: "Atom IR LED"
+    pin: GPIO35
+    num_leds: 4
+    rgb_order: GRB
+    chipset: WS2812
+    restore_mode: ALWAYS_OFF
+
+script:
+  - id: ir_led_timer
+    mode: restart
+    then:
+      - light.turn_on:
+          id: status_led
+          brightness: 80%
+          red: 0%
+          green: 0%
+          blue: 100%
+      - delay: 800ms   # czas świecenia diody
+      - light.turn_off:
+          id: status_led
+
+  - id: process_ir_code
+    mode: restart
+    parameters:
+      protocol: string
+      address: int
+      command: int
+    then:
+      - lambda: |-
+          if (id(last_address) != address || id(last_command) != command) {
+            id(last_address) = address;
+            id(last_command) = command;
+            id(click_count) = 0;
+          }
+          id(click_count)++;
+      - script.execute: ir_led_timer
+
+      # Okno czasowe na wykrycie drugiego kliknięcia (800ms)
+      - delay: 800ms
+      - lambda: |-
+          if (id(click_count) == 1) {
+            ESP_LOGI("IR_MATCH", ">>> WYKRYTO: SINGLE_CLICK (Addr: %d, Cmd: %d)", id(last_address), id(last_command));
+            id(mesh_ir_event).execute(protocol, id(last_address), id(last_command), "single");
+          } else if (id(click_count) >= 2) {
+            ESP_LOGE("IR_MATCH", ">>> WYKRYTO: DOUBLE_CLICK (Addr: %d, Cmd: %d)", id(last_address), id(last_command));
+            id(mesh_ir_event).execute(protocol, id(last_address), id(last_command), "double");
+          }
+
+          id(last_address) = -1;
+          id(last_command) = -1;
+          id(click_count) = 0;
+
+  # SKRYPT NADAWCZY DO HOME ASSISTANT
+  - id: mesh_ir_event
+    mode: parallel
+    parameters: { protocol: string, address: int, command: int, press_type: string }
+    then:
+      - homeassistant.event:
+          event: esphome.ir_code_received
+          data_template:
+            device: "atom_remote_control"
+            protocol: !lambda 'return protocol;'
+            press_type: !lambda 'return press_type;'
+            address: !lambda 'return std::to_string(address);'
+            command: !lambda 'return std::to_string(command);'
+
+remote_receiver:
+  id: ir_receiver
+  pin:
+    number: GPIO1
+    inverted: true
+    mode:
+      input: true
+      pullup: true
+
+  dump:
+    - rc5
+    - rc6
+    - nec
+
+  tolerance: 25%
+  filter: 50us
+  idle: 25ms
+  buffer_size: 4kb
+
+  on_rc5:
+    then:
+      - lambda: |-
+          ESP_LOGD("RAW_IR", "RC5 -> Addr: %d, Cmd: %d", x.address, x.command);
+      - script.execute:
+          id: process_ir_code
+          protocol: "RC5"
+          address: !lambda 'return x.address;'
+          command: !lambda 'return x.command;'
+
+  on_rc6:
+    then:
+      - lambda: |-
+          ESP_LOGD("RAW_IR", "RC6 -> Addr: %d, Cmd: %d", x.address, x.command);
+      - script.execute:
+          id: process_ir_code
+          protocol: "RC6"
+          address: !lambda 'return x.address;'
+          command: !lambda 'return x.command;'
+
+  on_nec:
+    then:
+      - lambda: |-
+          ESP_LOGD("RAW_IR", "NEC -> Addr: %d, Cmd: %d", x.address, x.command);
+      - script.execute:
+          id: process_ir_code
+          protocol: "NEC"
+          address: !lambda 'return x.address;'
+          command: !lambda 'return x.command;'
